@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Car Guard</title>
+<style>
+:root{color-scheme:light dark}
+body{font-family:system-ui,sans-serif;margin:0;padding:12px}
+canvas{width:100%;touch-action:none;background:#000;border-radius:8px}
+button{width:100%;padding:14px;font-size:1.1rem;margin-bottom:8px}
+#log img{width:100%;border-radius:8px}
+</style>
+</head>
+<body>
+<button id="start">Start camera</button>
+<p id="status">Tap Start, then drag a box on the ground around the car.</p>
+<canvas id="view"></canvas>
+<div id="log"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script>
+const WATCH = ['person', 'bicycle', 'motorcycle', 'dog', 'cat', 'cow'];
+const POST_ROLL = 5000;               // ms of recording after the zone clears
+const $ = id => document.getElementById(id);
+const video = document.createElement('video');
+const canvas = $('view'), ctx = canvas.getContext('2d');
+let model, audio, zone, dragStart, boxes = [], recorder, lastSeen = 0;
+
+const say = text => $('status').textContent = text;
+
+function point(e) {
+  const r = canvas.getBoundingClientRect();
+  return [(e.clientX - r.left) * canvas.width / r.width,
+          (e.clientY - r.top) * canvas.height / r.height];
+}
+canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); dragStart = point(e); zone = null; };
+canvas.onpointermove = e => {
+  if (!dragStart) return;
+  const [x, y] = point(e), [x0, y0] = dragStart;
+  zone = {x: Math.min(x, x0), y: Math.min(y, y0), w: Math.abs(x - x0), h: Math.abs(y - y0)};
+};
+canvas.onpointerup = canvas.onpointercancel = () => {
+  dragStart = null;
+  if (zone && (zone.w < 30 || zone.h < 30)) zone = null;
+  say(zone ? 'Watching the zone.' : 'Box too small. Drag again.');
+};
+
+function draw() {
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'lime';
+  boxes.forEach(b => ctx.strokeRect(...b.bbox));
+  if (zone) { ctx.strokeStyle = 'red'; ctx.strokeRect(zone.x, zone.y, zone.w, zone.h); }
+  requestAnimationFrame(draw);
+}
+
+function beep() {
+  const osc = audio.createOscillator();
+  osc.connect(audio.destination);
+  osc.frequency.value = 900;
+  osc.start();
+  osc.stop(audio.currentTime + 0.6);
+}
+
+function save(url, name) {
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.textContent = 'Save ' + name;
+  return a;
+}
+
+function startEvent(label) {
+  const now = new Date();
+  const stamp = now.toLocaleString('sv').replace(/[: ]/g, '-');
+  const type = MediaRecorder.isTypeSupported('video/mp4') ? 'video/mp4' : 'video/webm';
+  const chunks = [];
+  const entry = document.createElement('div');
+  const title = document.createElement('p');
+  const img = new Image();
+  title.textContent = `${label} entered at ${now.toLocaleString('en-IN')}`;
+  img.src = canvas.toDataURL('image/jpeg', 0.8);
+  entry.append(title, img, save(img.src, stamp + '.jpg'));
+  $('log').prepend(entry);
+
+  recorder = new MediaRecorder(canvas.captureStream(15), {mimeType: type});
+  recorder.ondataavailable = e => chunks.push(e.data);
+  recorder.onstop = () => {
+    const link = save(URL.createObjectURL(new Blob(chunks, {type})),
+                      `${stamp}.${type.split('/')[1]}`);
+    entry.append(document.createElement('br'), link);
+    link.click();                     // auto-save to Downloads
+  };
+  recorder.start();
+  beep();
+}
+
+async function detect() {
+  try {
+    const found = await model.detect(video);
+    const sx = canvas.width / video.videoWidth, sy = canvas.height / video.videoHeight;
+    boxes = found.filter(f => WATCH.includes(f.class) && f.score > 0.5)
+                 .map(f => ({label: f.class,
+                             bbox: [f.bbox[0] * sx, f.bbox[1] * sy, f.bbox[2] * sx, f.bbox[3] * sy]}));
+    const intruder = zone && !dragStart && boxes.find(({bbox: [x, y, w, h]}) => {
+      const fx = x + w / 2, fy = y + h;   // feet position
+      return fx >= zone.x && fx <= zone.x + zone.w && fy >= zone.y && fy <= zone.y + zone.h;
+    });
+    if (intruder) {
+      lastSeen = Date.now();
+      if (!recorder || recorder.state === 'inactive') startEvent(intruder.label);
+    } else if (recorder && recorder.state === 'recording' && Date.now() - lastSeen > POST_ROLL) {
+      recorder.stop();
+    }
+  } catch (e) {
+    say('Error: ' + e.message);
+  }
+  setTimeout(detect, 200);
+}
+
+$('start').onclick = async () => {
+  $('start').disabled = true;
+  audio = new AudioContext();
+  try {
+    say('Opening camera...');
+    video.srcObject = await navigator.mediaDevices.getUserMedia(
+      {video: {facingMode: 'environment', width: {ideal: 640}}, audio: false});
+    video.muted = true;
+    video.playsInline = true;
+    await video.play();
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    draw();
+    say('Loading detection model...');
+    model = await cocoSsd.load();
+    try { await navigator.wakeLock.request('screen'); } catch (e) {}
+    say('Drag a box on the ground around the car.');
+    detect();
+  } catch (e) {
+    say('Could not start: ' + e.message);
+    $('start').disabled = false;
+  }
+};
+</script>
+</body>
+</html>
