@@ -9,9 +9,13 @@
 body{font-family:system-ui,sans-serif;margin:0;padding:12px}
 canvas{width:100%;touch-action:none;background:#000;border-radius:8px}
 .row{display:flex;gap:6px;margin:6px 0}
+input{flex:1;min-width:0;padding:12px;font-size:1rem}
 button,select{flex:1;padding:12px 4px;font-size:1rem}
 table{width:100%;border-collapse:collapse;margin-bottom:12px}
 td,th{border:1px solid #8888;padding:6px;text-align:left;font-size:.9rem}
+#cover{position:fixed;inset:0;background:#000;z-index:9;touch-action:none}
+#cover[hidden]{display:none}
+#cover span{position:absolute;bottom:20px;width:100%;text-align:center;color:#444}
 </style>
 </head>
 <body>
@@ -21,6 +25,12 @@ td,th{border:1px solid #8888;padding:6px;text-align:left;font-size:.9rem}
 <div class="row"><button id="rec">⏺ Record</button><button id="pause">⏸ Pause</button></div>
 <div class="row"><button id="out">Zoom −</button><button id="in">Zoom +</button><button id="light">Light: Auto</button></div>
 <div class="row"><button id="flash">Flash: ON</button><button id="sound">Sound: ON</button></div>
+<div class="row"><button id="saver">Battery saver: ON</button><button id="dark">Black screen</button></div>
+<div id="cover" hidden><span>Monitoring. Double-tap to exit.</span></div>
+<h3>Telegram alerts</h3>
+<div class="row"><input id="token" type="password" placeholder="Bot token" autocomplete="off"></div>
+<div class="row"><input id="chat" inputmode="numeric" placeholder="Chat ID"></div>
+<div class="row"><button id="tg">Telegram: OFF</button><button id="test">Test message</button></div>
 <h3>Report</h3>
 <div class="row"><select id="period"><option value="10">Day-wise</option><option value="7">Month-wise</option><option value="13">Hour-wise</option></select>
 <button id="excel">Download Excel</button></div>
@@ -44,18 +54,48 @@ const probe = make(), pctx = probe.getContext('2d', {willReadFrequently: true});
 probe.width = 32; probe.height = 24;
 const MODES = ['Auto', 'Day', 'Night'];
 let model, audio, zone, dragStart, boxes = [], recorder, db;
+let saver = true, activeUntil = 0, lastScan = 0, previous;
 let flashOn = true, soundOn = true, torchTimer, lastAlarm = 0;
 let tracks = [], clipId, lastId = 0, zoom = 1, mode = 0, gain = 1, paused = false, manual = false, muted = false, lastSeen = 0;
 
 const say = text => $('status').textContent = text;
-const stampOf = ms => new Date(ms).toLocaleString('sv');
+const stampOf = ms => new Date(ms).toLocaleString('sv');   // sortable form, for files and grouping
+const two = n => String(n).padStart(2, '0');
+const hour12 = h => [two(h % 12 || 12), h < 12 ? 'AM' : 'PM'];
+function show(ms) {                                       // dd:mm:yyyy hh:mm:ss AM/PM
+  const d = new Date(ms), [h, half] = hour12(d.getHours());
+  return `${two(d.getDate())}:${two(d.getMonth() + 1)}:${d.getFullYear()} ` +
+         `${h}:${two(d.getMinutes())}:${two(d.getSeconds())} ${half}`;
+}
+function showPeriod(key) {                                // yyyy-mm, yyyy-mm-dd or yyyy-mm-dd hh:00
+  const [date, time] = key.split(' ');
+  const day = date.split('-').reverse().join(':');
+  if (!time) return day;
+  const [h, half] = hour12(+time.slice(0, 2));
+  return `${day} ${h}:00 ${half}`;
+}
 const fileName = (id, ext) => stampOf(id).replace(/[: ]/g, '-') + '.' + ext;
 const recording = () => recorder && recorder.state !== 'inactive';
 
 // ---------- storage ----------
 const open = indexedDB.open('carguard', 1);
 open.onupgradeneeded = () => open.result.createObjectStore('events', {keyPath: 'id'});
-open.onsuccess = () => { db = open.result; report(); };
+open.onsuccess = () => { db = open.result; cleanup(); setInterval(cleanup, 3600000); };
+// After 30 days, remove photos and videos but keep the small count entries for month-wise reports.
+const KEEP_DAYS = 30;
+function cleanup() {
+  const transaction = db.transaction('events', 'readwrite');
+  const old = IDBKeyRange.upperBound(Date.now() - KEEP_DAYS * 86400000);
+  transaction.objectStore('events').openCursor(old).onsuccess = e => {
+    const cursor = e.target.result;
+    if (!cursor) return;
+    const {photo, video, ...entry} = cursor.value;
+    if (entry.label === 'clip') cursor.delete();
+    else if (photo || video) cursor.update(entry);
+    cursor.continue();
+  };
+  transaction.oncomplete = report;
+}
 const store = mode => db.transaction('events', mode).objectStore('events');
 function put(event) {
   const req = store('readwrite').put(event);
@@ -90,9 +130,46 @@ function draw() {
   if (zone) { vctx.strokeStyle = 'red'; vctx.strokeRect(zone.x, zone.y, zone.w, zone.h); }
   vctx.fillStyle = 'yellow';
   vctx.font = '16px sans-serif';
-  vctx.fillText(stampOf(Date.now()), 8, 20);
-  requestAnimationFrame(draw);
+  vctx.fillText(show(Date.now()), 8, 20);
+  // In black screen mode, redraw only 5 times a second unless a video is being recorded.
+  const idle = saver && Date.now() > activeUntil;
+  if ((idle || !$('cover').hidden) && !recording()) setTimeout(draw, 200);
+  else requestAnimationFrame(draw);
 }
+
+// ---------- motion check (much cheaper than full detection) ----------
+const small = make(), sctx = small.getContext('2d', {willReadFrequently: true});
+small.width = 64; small.height = 48;
+function motion() {
+  sctx.drawImage(frame, 0, 0, 64, 48);
+  const d = sctx.getImageData(0, 0, 64, 48).data;
+  const grey = new Uint8Array(3072);
+  let changed = 0;
+  for (let i = 0; i < 3072; i++) {
+    grey[i] = 0.3 * d[4 * i] + 0.6 * d[4 * i + 1] + 0.1 * d[4 * i + 2];
+    if (previous && Math.abs(grey[i] - previous[i]) > 25) changed++;
+  }
+  previous = grey;
+  return changed > 15;                    // about 0.5% of the picture
+}
+
+// ---------- remembered settings ----------
+function remember() {
+  try {
+    localStorage.setItem('carguard', JSON.stringify(
+      {zone, zoom, mode, flashOn, soundOn, saver, size: [view.width, view.height]}));
+  } catch (e) {}
+}
+function showSettings() {
+  $('light').textContent = 'Light: ' + MODES[mode];
+  $('flash').textContent = 'Flash: ' + (flashOn ? 'ON' : 'OFF');
+  $('sound').textContent = 'Sound: ' + (soundOn ? 'ON' : 'OFF');
+  $('saver').textContent = 'Battery saver: ' + (saver ? 'ON' : 'OFF');
+}
+let saved = {};
+try { saved = JSON.parse(localStorage.getItem('carguard')) || {}; } catch (e) {}
+({zoom = zoom, mode = mode, flashOn = flashOn, soundOn = soundOn, saver = saver} = saved);
+showSettings();
 
 // ---------- zone ----------
 function point(e) {
@@ -108,6 +185,7 @@ view.onpointermove = e => {
 view.onpointerup = view.onpointercancel = () => {
   dragStart = null;
   if (zone && (zone.w < 30 || zone.h < 30)) zone = null;
+  remember();
   say(zone ? 'Watching the zone.' : 'Box too small. Drag again.');
 };
 
@@ -221,6 +299,13 @@ async function detect() {
   try {
     if (!paused) {
       autoGain();
+      const time = Date.now();
+      if (motion()) activeUntil = time + 5000;
+      const busy = time < activeUntil || recording() ||
+                   boxes.some(b => b.type === 'Person' || b.type === 'Animal');
+      // When nothing moves, run full detection only every 1.5 seconds as a safety check.
+      if (saver && !busy && time - lastScan < 1500) return setTimeout(detect, 200);
+      lastScan = time;
       const found = await model.detect(frame);
       if (paused) return setTimeout(detect, 200);
       boxes = dropRiders(found.filter(f => CAT[f.class] && f.score > (gain > 1.3 ? 0.4 : 0.5))
@@ -241,6 +326,11 @@ async function detect() {
         view.toBlob(photo => {
           events.forEach(e => put({...e, photo, photoName}));
           download(photo, photoName);
+          if (tg.on && Date.now() - lastSent > 10000) {       // at most one photo every 10 s
+            lastSent = Date.now();
+            telegram('sendPhoto', {photo,
+              caption: `${events.map(e => e.label).join(', ')} detected, ${show(events[0].id)}`});
+          }
         }, 'image/jpeg', 0.8);
         say('Counted: ' + crossed.map(b => b.type).join(', '));
       }
@@ -278,6 +368,7 @@ function setZoom(step) {
   zoom = next;
   zone = null;
   tracks = [];
+  remember();
   say(`Zoom ${zoom}x. Draw the box again.`);
 }
 $('in').onclick = () => setZoom(0.5);
@@ -286,17 +377,75 @@ $('light').onclick = () => {
   mode = (mode + 1) % 3;
   $('light').textContent = 'Light: ' + MODES[mode];
   if (model) autoGain();
+  remember();
 };
 
 $('flash').onclick = () => {
   flashOn = !flashOn;
   if (!flashOn) torch(false);
-  $('flash').textContent = 'Flash: ' + (flashOn ? 'ON' : 'OFF');
+  showSettings();
+  remember();
 };
 $('sound').onclick = () => {
   soundOn = !soundOn;
-  $('sound').textContent = 'Sound: ' + (soundOn ? 'ON' : 'OFF');
+  showSettings();
+  remember();
 };
+
+$('saver').onclick = () => {
+  saver = !saver;
+  showSettings();
+  remember();
+};
+
+// ---------- telegram (details are stored only in this browser) ----------
+let tg = {on: false, token: '', chat: ''}, lastSent = 0;
+try { tg = {...tg, ...JSON.parse(localStorage.getItem('carguard-tg'))}; } catch (e) {}
+$('token').value = tg.token;
+$('chat').value = tg.chat;
+function saveTelegram() {
+  tg.token = $('token').value.trim();
+  tg.chat = $('chat').value.trim();
+  try { localStorage.setItem('carguard-tg', JSON.stringify(tg)); } catch (e) {}
+  $('tg').textContent = 'Telegram: ' + (tg.on ? 'ON' : 'OFF');
+}
+saveTelegram();
+$('token').onchange = $('chat').onchange = saveTelegram;
+$('tg').onclick = () => { tg.on = !tg.on; saveTelegram(); };
+
+async function telegram(method, fields) {
+  if (!tg.token || !tg.chat) return say('Enter the bot token and Chat ID first.');
+  const body = new FormData();
+  body.append('chat_id', tg.chat);
+  Object.entries(fields).forEach(([key, value]) => body.append(key, value));
+  try {
+    const reply = await (await fetch(`https://api.telegram.org/bot${tg.token}/${method}`,
+                                     {method: 'POST', body})).json();
+    say(reply.ok ? 'Telegram message sent.' : 'Telegram error: ' + reply.description);
+  } catch (e) {
+    say('Telegram failed. Check the internet connection.');
+  }
+}
+$('test').onclick = () => { saveTelegram(); telegram('sendMessage', {text: 'Car Guard test message'}); };
+
+// ---------- black screen ----------
+let lastTap = 0;
+$('dark').onclick = () => {
+  if (!model) return say('Start the camera first.');
+  $('cover').hidden = false;
+  document.documentElement.requestFullscreen?.().catch(() => {});
+};
+$('cover').onpointerup = () => {
+  if (Date.now() - lastTap < 400) {
+    $('cover').hidden = true;
+    if (document.fullscreenElement) document.exitFullscreen();
+  }
+  lastTap = Date.now();
+};
+// The screen lock is dropped when the page is hidden, so ask for it again on return.
+document.addEventListener('visibilitychange', () => {
+  if (model && !document.hidden) navigator.wakeLock?.request('screen').catch(() => {});
+});
 
 // ---------- report ----------
 const counted = events => events.filter(e => e.label !== 'clip' && e.label !== 'manual');
@@ -310,7 +459,7 @@ function summary(events, length) {
     rows[key][TYPES.indexOf(typeOf(e))]++;
   });
   return Object.entries(rows).sort().reverse()
-    .map(([key, n]) => [key, ...n, n.reduce((a, b) => a + b, 0)]);
+    .map(([key, n]) => [showPeriod(key), ...n, n.reduce((a, b) => a + b, 0)]);
 }
 
 // The saved video belonging to a record, if any.
@@ -337,7 +486,7 @@ async function report() {
   $('counts').innerHTML = row(['Period', ...TYPES, 'Total'], 'th') +
     summary(events, +$('period').value).map(r => row(r)).join('');
   $('events').innerHTML = row(['Time', 'Type', 'Open'], 'th') +
-    listed(events).reverse().slice(0, 30).map(e => row([stampOf(e.id), e.manual ? 'Manual' : typeOf(e),
+    listed(events).reverse().slice(0, 30).map(e => row([show(e.id), e.manual ? 'Manual' : typeOf(e),
       link(e.photo, 'Photo') + ' ' + link((videoOf(e, byId) || {}).video, 'Video')])).join('');
 }
 $('period').onchange = report;
@@ -355,7 +504,7 @@ $('excel').onclick = async () => {
     add(name, [['Period', ...TYPES, 'Total'], ...summary(events, length)]));
   const sheet = add('Events', [['Time', 'Type', 'Photo', 'Video'], ...listed(events).map(e => {
     const v = videoOf(e, byId);
-    return [stampOf(e.id), e.manual ? 'Manual' : typeOf(e),
+    return [show(e.id), e.manual ? 'Manual' : typeOf(e),
             e.photoName || fileName(e.id, 'jpg'), v ? fileName(v.id, v.ext) : ''];
   })]);
   Object.keys(sheet).filter(k => /^[CD]\d+$/.test(k) && k.slice(1) > 1).forEach(k => {
@@ -374,7 +523,7 @@ $('start').onclick = async () => {
   try {
     say('Opening camera...');
     video.srcObject = await navigator.mediaDevices.getUserMedia(
-      {video: {facingMode: 'environment', width: {ideal: 640}}, audio: false});
+      {video: {facingMode: 'environment', width: {ideal: 640}, frameRate: {ideal: 15}}, audio: false});
     video.muted = true;
     video.playsInline = true;
     await video.play();
@@ -385,7 +534,9 @@ $('start').onclick = async () => {
     const loaded = await cocoSsd.load();
     model = loaded;
     try { await navigator.wakeLock.request('screen'); } catch (e) {}
-    say('Drag a box on the ground around the car.');
+    // Reuse the last box only if the picture has the same shape (same phone orientation).
+    if (saved.zone && saved.size[0] === view.width && saved.size[1] === view.height) zone = saved.zone;
+    say(zone ? 'Saved box restored. Check it, or drag a new one.' : 'Drag a box on the ground around the car.');
     detect();
   } catch (e) {
     say('Could not start: ' + e.message);
