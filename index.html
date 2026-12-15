@@ -27,6 +27,11 @@ td,th{border:1px solid #8888;padding:6px;text-align:left;font-size:.9rem}
 <div class="row"><button id="flash">Flash: ON</button><button id="sound">Sound: ON</button></div>
 <div class="row"><button id="saver">Battery saver: ON</button><button id="dark">Black screen</button></div>
 <div id="cover" hidden><span>Monitoring. Double-tap to exit.</span></div>
+<div class="row"><button id="shape">Shape: Box</button><button id="park">Ignore my parked car</button><button id="engine">Model: Current</button>
+</div>
+<div class="row"><button id="cam">Camera: Back</button><button id="auto">Auto-switch: OFF</button></div>
+<div class="row"><button id="both">Both cameras (test): OFF</button></div>
+<div class="row"><button id="clear">Clear all shapes (0)</button><button id="move">Movement alert: OFF</button></div>
 <h3>Telegram alerts</h3>
 <div class="row"><input id="token" type="password" placeholder="Bot token" autocomplete="off"></div>
 <div class="row"><input id="chat" inputmode="numeric" placeholder="Chat ID"></div>
@@ -43,7 +48,7 @@ td,th{border:1px solid #8888;padding:6px;text-align:left;font-size:.9rem}
 <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 <script>
 const CAT = {person: 'Person', car: 'Car', bicycle: 'Bike', motorcycle: 'Bike', dog: 'Animal', cat: 'Animal', cow: 'Animal'};
-const TYPES = ['Person', 'Car', 'Bike', 'Animal'];
+const TYPES = ['Person', 'Car', 'Bike', 'Animal', 'Movement'];
 const POST_ROLL = 5000;
 const $ = id => document.getElementById(id);
 const make = () => document.createElement('canvas');
@@ -53,8 +58,11 @@ const frame = make(), fctx = frame.getContext('2d');       // zoomed + brightene
 const probe = make(), pctx = probe.getContext('2d', {willReadFrequently: true});
 probe.width = 32; probe.height = 24;
 const MODES = ['Auto', 'Day', 'Night'];
-let model, audio, zone, dragStart, boxes = [], recorder, db;
-let saver = true, activeUntil = 0, lastScan = 0, previous;
+let model, audio, draft, dragStart, boxes = [], recorder, db;
+const video2 = document.createElement('video');
+let moveMode = 0, moveStreak = 0, lastMove = 0, lastCounted = 0, regionChanged = 0;
+let zones = [], lines = [], shape = 'box', both = false, facing = 'environment', autoMin = 0, cameraSince = 0, switching = false;
+let basicModel, accurateModel, parked = null, saver = true, activeUntil = 0, lastScan = 0, previous;
 let flashOn = true, soundOn = true, torchTimer, lastAlarm = 0;
 let tracks = [], clipId, lastId = 0, zoom = 1, mode = 0, gain = 1, paused = false, manual = false, muted = false, lastSeen = 0;
 
@@ -116,18 +124,46 @@ function autoGain() {
   gain += (target - gain) * 0.3;                            // change smoothly
 }
 
+function drawZone(z) {
+  vctx.strokeStyle = 'red';
+  vctx.lineWidth = 3;
+  vctx.strokeRect(z.x, z.y, z.w, z.h);
+}
+function drawLine({x1, y1, x2, y2}) {
+  const len = Math.hypot(x2 - x1, y2 - y1) || 1;
+  const nx = (y2 - y1) / len * 30, ny = -(x2 - x1) / len * 30;     // arrow points to the "In" side (left of the drag)
+  const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+  vctx.strokeStyle = vctx.fillStyle = 'red';
+  vctx.lineWidth = 4;
+  vctx.beginPath();
+  vctx.moveTo(x1, y1); vctx.lineTo(x2, y2);
+  vctx.moveTo(mx, my); vctx.lineTo(mx + nx, my + ny);
+  vctx.stroke();
+  vctx.font = '14px sans-serif';
+  vctx.fillText('IN', mx + nx * 1.4 - 8, my + ny * 1.4 + 5);
+}
+
 function draw() {
+  if (switching) return requestAnimationFrame(draw);   // camera is being changed
   const w = video.videoWidth / zoom, h = video.videoHeight / zoom;
   fctx.filter = `brightness(${gain}) contrast(${gain > 1.3 ? 1.15 : 1})`;
   fctx.drawImage(video, (video.videoWidth - w) / 2, (video.videoHeight - h) / 2, w, h,
                  0, 0, frame.width, frame.height);
   vctx.drawImage(frame, 0, 0);
+  if (both && video2.videoWidth) {                         // small inset of the other camera, recorded too
+    const iw = view.width * 0.3, ih = iw * video2.videoHeight / video2.videoWidth;
+    vctx.drawImage(video2, view.width - iw - 6, view.height - ih - 6, iw, ih);
+    vctx.strokeStyle = 'white';
+    vctx.strokeRect(view.width - iw - 6, view.height - ih - 6, iw, ih);
+  }
   vctx.lineWidth = 3;
   vctx.strokeStyle = 'lime';
   vctx.fillStyle = 'lime';
   vctx.font = '14px sans-serif';
   boxes.forEach(b => { vctx.strokeRect(...b.bbox); vctx.fillText(b.type, b.bbox[0] + 3, b.bbox[1] + 14); });
-  if (zone) { vctx.strokeStyle = 'red'; vctx.strokeRect(zone.x, zone.y, zone.w, zone.h); }
+  zones.forEach(drawZone);
+  lines.forEach(drawLine);
+  if (draft) draft.kind === 'line' ? drawLine(draft) : drawZone(draft);
   vctx.fillStyle = 'yellow';
   vctx.font = '16px sans-serif';
   vctx.fillText(show(Date.now()), 8, 20);
@@ -140,53 +176,90 @@ function draw() {
 // ---------- motion check (much cheaper than full detection) ----------
 const small = make(), sctx = small.getContext('2d', {willReadFrequently: true});
 small.width = 64; small.height = 48;
+// Is this point (picture coordinates) inside a drawn box, or within 30 px of a drawn line?
+function inWatchedArea(x, y) {
+  return zones.some(z => x >= z.x && x <= z.x + z.w && y >= z.y && y <= z.y + z.h) ||
+    lines.some(l => {
+      const dx = l.x2 - l.x1, dy = l.y2 - l.y1;
+      const u = Math.max(0, Math.min(1, ((x - l.x1) * dx + (y - l.y1) * dy) / (dx * dx + dy * dy || 1)));
+      return Math.hypot(x - (l.x1 + u * dx), y - (l.y1 + u * dy)) < 30;
+    });
+}
+
 function motion() {
   sctx.drawImage(frame, 0, 0, 64, 48);
   const d = sctx.getImageData(0, 0, 64, 48).data;
   const grey = new Uint8Array(3072);
   let changed = 0;
+  regionChanged = 0;
   for (let i = 0; i < 3072; i++) {
     grey[i] = 0.3 * d[4 * i] + 0.6 * d[4 * i + 1] + 0.1 * d[4 * i + 2];
-    if (previous && Math.abs(grey[i] - previous[i]) > 25) changed++;
+    if (previous && Math.abs(grey[i] - previous[i]) > 25) {
+      changed++;
+      if (moveMode && inWatchedArea((i % 64 + 0.5) * view.width / 64, (Math.floor(i / 64) + 0.5) * view.height / 48)) regionChanged++;
+    }
   }
   previous = grey;
-  return changed > 15;                    // about 0.5% of the picture
+  return changed > 15 || (moveMode > 0 && regionChanged >= 8);   // about 0.5% of the picture
 }
 
-// ---------- remembered settings ----------
-function remember() {
-  try {
-    localStorage.setItem('carguard', JSON.stringify(
-      {zone, zoom, mode, flashOn, soundOn, saver, size: [view.width, view.height]}));
-  } catch (e) {}
+// Movement inside the drawn shapes, even when nothing is recognised.
+// High = small movement counts, Low = only larger movement. Needs several frames in a row.
+const MOVE_LEVELS = [null, {px: 8, frames: 3}, {px: 25, frames: 4}];
+const MOVE_COOLDOWN = 20000;
+function movementTrigger(changedPixels, now) {
+  const level = MOVE_LEVELS[moveMode];
+  if (!level) return false;
+  moveStreak = changedPixels >= level.px ? moveStreak + 1 : 0;
+  if (moveStreak >= level.frames && now - lastMove > MOVE_COOLDOWN) {
+    lastMove = now;
+    moveStreak = 0;
+    return true;
+  }
+  return false;
 }
-function showSettings() {
-  $('light').textContent = 'Light: ' + MODES[mode];
-  $('flash').textContent = 'Flash: ' + (flashOn ? 'ON' : 'OFF');
-  $('sound').textContent = 'Sound: ' + (soundOn ? 'ON' : 'OFF');
-  $('saver').textContent = 'Battery saver: ' + (saver ? 'ON' : 'OFF');
-}
-let saved = {};
-try { saved = JSON.parse(localStorage.getItem('carguard')) || {}; } catch (e) {}
-({zoom = zoom, mode = mode, flashOn = flashOn, soundOn = soundOn, saver = saver} = saved);
-showSettings();
 
 // ---------- zone ----------
 function point(e) {
   const r = view.getBoundingClientRect();
   return [(e.clientX - r.left) * view.width / r.width, (e.clientY - r.top) * view.height / r.height];
 }
-view.onpointerdown = e => { view.setPointerCapture(e.pointerId); dragStart = point(e); zone = null; tracks = []; };
+const MAX_SHAPES = 4;
+view.onpointerdown = e => {
+  view.setPointerCapture(e.pointerId);
+  dragStart = point(e);
+  draft = null;
+};
 view.onpointermove = e => {
   if (!dragStart) return;
   const [x, y] = point(e), [x0, y0] = dragStart;
-  zone = {x: Math.min(x, x0), y: Math.min(y, y0), w: Math.abs(x - x0), h: Math.abs(y - y0)};
+  draft = shape === 'line' ? {kind: 'line', x1: x0, y1: y0, x2: x, y2: y}
+                           : {kind: 'box', x: Math.min(x, x0), y: Math.min(y, y0), w: Math.abs(x - x0), h: Math.abs(y - y0)};
 };
 view.onpointerup = view.onpointercancel = () => {
   dragStart = null;
-  if (zone && (zone.w < 30 || zone.h < 30)) zone = null;
+  const shapeDrawn = draft;
+  draft = null;
+  if (!shapeDrawn) return;
+  const big = shapeDrawn.kind === 'line' ? Math.hypot(shapeDrawn.x2 - shapeDrawn.x1, shapeDrawn.y2 - shapeDrawn.y1) >= 30
+                                         : shapeDrawn.w >= 30 && shapeDrawn.h >= 30;
+  const list = shapeDrawn.kind === 'line' ? lines : zones;
+  if (!big) return say('Too small. Drag again.');
+  if (list.length >= MAX_SHAPES) return say(`Maximum ${MAX_SHAPES} ${shapeDrawn.kind === 'line' ? 'lines' : 'boxes'}. Tap Clear all shapes.`);
+  list.push(shapeDrawn);
+  tracks = [];
+  showSettings();
   remember();
-  say(zone ? 'Watching the zone.' : 'Box too small. Drag again.');
+  say(`${zones.length} box(es) and ${lines.length} line(s) watched.` +
+      (shapeDrawn.kind === 'line' ? ' Crossing toward IN counts as In.' : ''));
+};
+$('clear').onclick = () => {
+  zones = [];
+  lines = [];
+  tracks = [];
+  showSettings();
+  remember();
+  say('All shapes cleared. Draw a box or a line.');
 };
 
 // ---------- recording ----------
@@ -214,7 +287,7 @@ async function alarm() {
   if (!flashOn) return;
   clearTimeout(torchTimer);
   if (await torch(true)) torchTimer = setTimeout(() => torch(false), 4000);
-  else say('Flash is not available on this camera or browser.');
+  else if (facing === 'environment') say('Flash is not available on this camera or browser.');
 }
 
 function download(blob, name) {
@@ -251,7 +324,7 @@ function startEvent(label) {
 // ---------- tracking and counting ----------
 const newId = () => lastId = Math.max(Date.now(), lastId + 1);
 const feet = ([x, y, w, h]) => [x + w / 2, y + h];
-const inZone = ([x, y]) => x >= zone.x && x <= zone.x + zone.w && y >= zone.y && y <= zone.y + zone.h;
+const inZone = ([x, y]) => zones.some(z => x >= z.x && x <= z.x + z.w && y >= z.y && y <= z.y + z.h);
 
 // A person sitting on a bike is one bike, not a person plus a bike.
 function dropRiders(list) {
@@ -262,14 +335,37 @@ function dropRiders(list) {
   }));
 }
 
-// Returns the objects that have just crossed into the zone.
+// Which side of a drawn line a point is on (+1 right, -1 left of the drag), with a small dead band.
+function sideOf(ln, x, y) {
+  const dx = ln.x2 - ln.x1, dy = ln.y2 - ln.y1, len = Math.hypot(dx, dy);
+  const d = (dx * (y - ln.y1) - dy * (x - ln.x1)) / len;
+  const along = ((x - ln.x1) * dx + (y - ln.y1) * dy) / (len * len);
+  return {side: d > 12 ? 1 : d < -12 ? -1 : 0, along};
+}
+// Returns 'In' (towards the arrow), 'Out', or null when the object has not crossed any line.
+function lineCrossing(t, bbox, now) {
+  const cx = bbox[0] + bbox[2] / 2, cy = bbox[1] + bbox[3] / 2;
+  t.sides = t.sides || [];
+  let result = null;
+  lines.forEach((ln, i) => {
+    const {side, along} = sideOf(ln, cx, cy);
+    if (!side) return;
+    const crossed = t.sides[i] && t.sides[i] !== side && along > -0.15 && along < 1.15 &&
+                    now - (t.crossedAt || 0) > 3000;
+    t.sides[i] = side;
+    if (crossed && !result) { t.crossedAt = now; result = side < 0 ? 'In' : 'Out'; }
+  });
+  return result;
+}
+
+// Returns the objects that have just crossed into the zone (or over the line).
 function track(list, now) {
   tracks = tracks.filter(t => now - t.seen < 2000);
   const pairs = [];
   list.forEach(b => tracks.forEach(t => {
     const [ax, ay] = feet(b.bbox), [bx, by] = feet(t.bbox);
     const d = Math.hypot(ax - bx, ay - by);
-    if (b.type === t.type && d < Math.max(80, b.bbox[2])) pairs.push({b, t, d});
+    if ((b.type === t.type || (isVehicle(b.type) && isVehicle(t.type))) && d < Math.max(80, b.bbox[2])) pairs.push({b, t, d});
   }));
   const used = new Set();
   pairs.sort((a, b) => a.d - b.d).forEach(({b, t}) => {
@@ -287,32 +383,54 @@ function track(list, now) {
       b.track = t;
     }
     t.bbox = b.bbox;
+    if (isVehicle(b.type)) {                // use the label seen most often
+      t.votes = t.votes || {Car: 0, Bike: 0};
+      t.votes[b.type]++;
+      t.type = b.type = t.votes.Car >= t.votes.Bike ? 'Car' : 'Bike';
+    }
     t.seen = now;
-    t.inside = inZone(feet(b.bbox));
-    if (!t.inside) t.wasOutside = true;
-    else if (t.wasOutside && !t.counted) { t.counted = true; crossed.push(b); }
+    if (lines.length) {
+      b.dir = lineCrossing(t, b.bbox, now);
+      if (b.dir) crossed.push(b);
+    }
+    if (zones.length) {
+      t.inside = inZone(feet(b.bbox));
+      if (!t.inside) t.wasOutside = true;
+      else if (t.wasOutside && !t.counted) { t.counted = true; if (!crossed.includes(b)) crossed.push(b); }
+    }
   });
   return crossed;
 }
 
 async function detect() {
   try {
-    if (!paused) {
+    // Auto-switch cameras when the time is up and nothing is being recorded.
+    if (autoMin && !both && !switching && !paused && !recording() && Date.now() - cameraSince > autoMin * 60000)
+      await openCamera(facing === 'user' ? 'environment' : 'user');
+    if (!paused && !switching) {
       autoGain();
       const time = Date.now();
       if (motion()) activeUntil = time + 5000;
       const busy = time < activeUntil || recording() ||
                    boxes.some(b => b.type === 'Person' || b.type === 'Animal');
       // When nothing moves, run full detection only every 1.5 seconds as a safety check.
-      if (saver && !busy && time - lastScan < 1500) return setTimeout(detect, 200);
+      if (saver && !busy && time - lastScan < 1500) { moveStreak = 0; return setTimeout(detect, 200); }
       lastScan = time;
       const found = await model.detect(frame);
       if (paused) return setTimeout(detect, 200);
-      boxes = dropRiders(found.filter(f => CAT[f.class] && f.score > (gain > 1.3 ? 0.4 : 0.5))
-                              .map(f => ({bbox: f.bbox, type: CAT[f.class]})));
+      boxes = dropRiders(found.filter(f => CAT[f.class] && f.score > (model === accurateModel && f.class === 'person' ? 0.35 : gain > 1.3 ? 0.4 : 0.5))
+                              .map(f => ({bbox: f.bbox, type: CAT[f.class]})))
+              .filter(b => !(isVehicle(b.type) && isParked(b.bbox)));
       const now = Date.now();
-      const crossed = zone && !dragStart ? track(boxes, now) : [];
-      if (boxes.some(b => b.track && b.track.counted && b.track.inside)) {
+      const crossed = (zones.length || lines.length) && !dragStart ? track(boxes, now) : [];
+      if (crossed.length) lastCounted = now;
+      // Recognised objects are counted as themselves, so movement is ignored just after them.
+      const calm = now - lastCounted > 10000 && !boxes.some(b => b.track && b.track.counted && b.track.inside);
+      if (!calm) moveStreak = 0;
+      else if ((zones.length || lines.length) && !dragStart && movementTrigger(regionChanged, now)) crossed.push({type: 'Movement'});
+      const present = crossed.length > 0 ||
+                      (zones.length > 0 && boxes.some(b => b.track && b.track.counted && b.track.inside));
+      if (present) {
         lastSeen = now;
         if (!recording() && !muted) startEvent('auto');
       } else if (now - lastSeen > POST_ROLL) {
@@ -321,7 +439,7 @@ async function detect() {
       }
       if (crossed.length) {
         const clip = recording() ? clipId : null;
-        const events = crossed.map(b => ({id: newId(), label: b.type, clip}));
+        const events = crossed.map(b => ({id: newId(), label: b.type, clip, dir: b.dir}));
         const photoName = fileName(events[0].id, 'jpg');
         view.toBlob(photo => {
           events.forEach(e => put({...e, photo, photoName}));
@@ -329,10 +447,10 @@ async function detect() {
           if (tg.on && Date.now() - lastSent > 10000) {       // at most one photo every 10 s
             lastSent = Date.now();
             telegram('sendPhoto', {photo,
-              caption: `${events.map(e => e.label).join(', ')} detected, ${show(events[0].id)}`});
+              caption: `${events.map(e => e.label + (e.dir ? ' (' + e.dir + ')' : '')).join(', ')} detected, ${show(events[0].id)}`});
           }
         }, 'image/jpeg', 0.8);
-        say('Counted: ' + crossed.map(b => b.type).join(', '));
+        say('Counted: ' + crossed.map(b => b.type + (b.dir ? ' ' + b.dir : '')).join(', '));
       }
       // Alarm on any crossing, or a person or animal anywhere in view (every 10 s at most).
       const visitor = boxes.some(b => b.type === 'Person' || b.type === 'Animal');
@@ -366,7 +484,10 @@ function setZoom(step) {
   const next = Math.min(4, Math.max(1, zoom + step));
   if (next === zoom) return;
   zoom = next;
-  zone = null;
+  zones = [];
+  lines = [];
+  parked = null;
+  showSettings();
   tracks = [];
   remember();
   say(`Zoom ${zoom}x. Draw the box again.`);
@@ -428,6 +549,60 @@ async function telegram(method, fields) {
 }
 $('test').onclick = () => { saveTelegram(); telegram('sendMessage', {text: 'Car Guard test message'}); };
 
+$('park').onclick = async () => {
+  if (!model) return say('Start the camera first.');
+  if (parked) parked = null;
+  else {
+    const cars = (await model.detect(frame)).filter(f => CAT[f.class] && isVehicle(CAT[f.class]));
+    cars.sort((a, b) => b.bbox[2] * b.bbox[3] - a.bbox[2] * a.bbox[3]);
+    if (!cars.length) return say('Car not detected. Make sure the whole car is visible and try again.');
+    parked = cars[0].bbox;
+    tracks = [];
+  }
+  showSettings();
+  remember();
+  say(parked ? 'Parked car will be ignored.' : 'Parked car setting cleared.');
+};
+
+// ---------- model choice (always starts with the current, lighter model) ----------
+$('engine').onclick = async () => {
+  if (!model) return say('Start the camera first.');
+  if (model === accurateModel) {
+    model = basicModel;
+  } else {
+    $('engine').disabled = true;
+    say('Loading the accurate model. Monitoring continues meanwhile...');
+    try {
+      accurateModel = accurateModel || await cocoSsd.load({base: 'mobilenet_v2'});
+      model = accurateModel;
+    } catch (e) {
+      say('Could not load it. Check the internet connection.');
+    }
+    $('engine').disabled = false;
+  }
+  const accurate = model === accurateModel;
+  $('engine').textContent = 'Model: ' + (accurate ? 'Accurate' : 'Current');
+  if (accurate) say('Accurate model is on.');
+  else if (accurateModel) say('Current model is on.');
+};
+
+$('move').onclick = () => {
+  moveMode = (moveMode + 1) % 3;
+  moveStreak = 0;
+  showSettings();
+  remember();
+  say(moveMode ? 'Movement alert ' + ['', 'High', 'Low'][moveMode] + ': movement inside your boxes or near your lines will alert.'
+               : 'Movement alert off.');
+};
+$('shape').onclick = () => {
+  shape = shape === 'box' ? 'line' : 'box';
+  tracks = [];
+  showSettings();
+  remember();
+  say(shape === 'line' ? 'Line mode. Drag along the gate or wall; you can add up to 4. IN is the arrow side, to the left of your drag.'
+                       : 'Box mode. You can add up to 4 boxes.');
+};
+
 // ---------- black screen ----------
 let lastTap = 0;
 $('dark').onclick = () => {
@@ -486,7 +661,7 @@ async function report() {
   $('counts').innerHTML = row(['Period', ...TYPES, 'Total'], 'th') +
     summary(events, +$('period').value).map(r => row(r)).join('');
   $('events').innerHTML = row(['Time', 'Type', 'Open'], 'th') +
-    listed(events).reverse().slice(0, 30).map(e => row([show(e.id), e.manual ? 'Manual' : typeOf(e),
+    listed(events).reverse().slice(0, 30).map(e => row([show(e.id), e.manual ? 'Manual' : typeOf(e) + (e.dir ? ' (' + e.dir + ')' : ''),
       link(e.photo, 'Photo') + ' ' + link((videoOf(e, byId) || {}).video, 'Video')])).join('');
 }
 $('period').onchange = report;
@@ -504,7 +679,7 @@ $('excel').onclick = async () => {
     add(name, [['Period', ...TYPES, 'Total'], ...summary(events, length)]));
   const sheet = add('Events', [['Time', 'Type', 'Photo', 'Video'], ...listed(events).map(e => {
     const v = videoOf(e, byId);
-    return [show(e.id), e.manual ? 'Manual' : typeOf(e),
+    return [show(e.id), e.manual ? 'Manual' : typeOf(e) + (e.dir ? ' (' + e.dir + ')' : ''),
             e.photoName || fileName(e.id, 'jpg'), v ? fileName(v.id, v.ext) : ''];
   })]);
   Object.keys(sheet).filter(k => /^[CD]\d+$/.test(k) && k.slice(1) > 1).forEach(k => {
@@ -517,26 +692,108 @@ $('wipe').onclick = () => {
     store('readwrite').clear().transaction.oncomplete = report;
 };
 
+// ---------- camera choice ----------
+async function openCamera(wanted) {
+  switching = true;
+  stopSecond();
+  const oldFacing = facing;
+  if (recording()) recorder.stop();                       // save the clip before changing camera
+  if (video.srcObject) {
+    cams[facing] = {zones, lines, parked, zoom, size: [view.width, view.height]};
+    video.srcObject.getTracks().forEach(t => t.stop());    // most phones allow one camera at a time
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({audio: false,
+      video: {facingMode: {ideal: wanted}, width: {ideal: 640}, frameRate: {ideal: 15}}});
+    facing = wanted;
+  } catch (e) {
+    if (!video.srcObject) { switching = false; throw e; }
+    say('That camera could not be opened. Going back to the other one.');
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({audio: false,
+        video: {facingMode: {ideal: oldFacing}, width: {ideal: 640}}});
+    } catch (e2) { switching = false; throw e2; }
+  }
+  video.srcObject = stream;
+  video.muted = true;
+  video.playsInline = true;
+  await video.play();
+  view.width = frame.width = video.videoWidth;
+  view.height = frame.height = video.videoHeight;
+  // Restore this camera's own box, parked car and zoom (the box only if the picture has the same shape).
+  const mine = cams[facing] || {};
+  const same = mine.size && mine.size[0] === view.width && mine.size[1] === view.height;
+  zones = same ? mine.zones || (mine.zone ? [mine.zone] : []) : [];     // also reads older saved boxes
+  lines = same ? mine.lines || (mine.line ? [mine.line] : []) : [];
+  parked = same ? mine.parked || null : null;
+  zoom = mine.zoom || 1;
+  tracks = [];
+  boxes = [];
+  previous = null;
+  cameraSince = Date.now();
+  switching = false;
+  showSettings();
+  remember();
+  if (facing !== oldFacing) say(`${facing === 'user' ? 'Front' : 'Back'} camera on. ` + (zones.length || lines.length ? 'Saved shapes restored.' : 'Draw a box or a line for this camera.'));
+}
+// ---------- both cameras at once (experiment; most phones do not allow it) ----------
+function stopSecond() {
+  if (video2.srcObject) video2.srcObject.getTracks().forEach(t => t.stop());
+  video2.srcObject = null;
+  both = false;
+  showSettings();
+}
+$('both').onclick = async () => {
+  if (!model) return say('Start the camera first.');
+  if (both) { stopSecond(); return say('Single camera mode.'); }
+  $('both').disabled = true;
+  const other = facing === 'user' ? 'environment' : 'user';
+  try {
+    video2.srcObject = await navigator.mediaDevices.getUserMedia({audio: false,
+      video: {facingMode: {exact: other}, width: {ideal: 320}, frameRate: {ideal: 10}}});
+    video2.muted = true;
+    video2.playsInline = true;
+    await video2.play();
+    await new Promise(done => setTimeout(done, 800));
+    const main = video.srcObject.getVideoTracks()[0];
+    if (main.readyState !== 'live' || main.muted) throw new Error('the first camera stopped');
+    both = true;
+    showSettings();
+    say('Both cameras are on (test). The other camera shows as a small picture. Detection uses the main camera only.');
+  } catch (e) {
+    stopSecond();
+    const main = video.srcObject && video.srcObject.getVideoTracks()[0];
+    if (!main || main.readyState !== 'live') await openCamera(facing).catch(() => {});
+    say('This phone or browser does not allow both cameras at once (' + e.message + ').');
+  }
+  $('both').disabled = false;
+};
+
+$('cam').onclick = () => {
+  if (!model) return say('Start the camera first.');
+  openCamera(facing === 'user' ? 'environment' : 'user').catch(e => say('Could not switch: ' + e.message));
+};
+$('auto').onclick = () => {
+  autoMin = autoMin === 0 ? 10 : autoMin === 10 ? 30 : 0;
+  cameraSince = Date.now();
+  showSettings();
+  remember();
+  if (autoMin) say(`Switching cameras every ${autoMin} minutes. Draw a box on each camera.`);
+};
+
 $('start').onclick = async () => {
   $('start').disabled = true;
   audio = new AudioContext();
   try {
     say('Opening camera...');
-    video.srcObject = await navigator.mediaDevices.getUserMedia(
-      {video: {facingMode: 'environment', width: {ideal: 640}, frameRate: {ideal: 15}}, audio: false});
-    video.muted = true;
-    video.playsInline = true;
-    await video.play();
-    view.width = frame.width = video.videoWidth;
-    view.height = frame.height = video.videoHeight;
+    await openCamera('environment');
     draw();
     say('Loading detection model...');
     const loaded = await cocoSsd.load();
-    model = loaded;
+    model = basicModel = loaded;
     try { await navigator.wakeLock.request('screen'); } catch (e) {}
-    // Reuse the last box only if the picture has the same shape (same phone orientation).
-    if (saved.zone && saved.size[0] === view.width && saved.size[1] === view.height) zone = saved.zone;
-    say(zone ? 'Saved box restored. Check it, or drag a new one.' : 'Drag a box on the ground around the car.');
+    say(zones.length || lines.length ? 'Saved shapes restored. Check them, or draw more.' : 'Drag a box or a line around the car, gate or wall.');
     detect();
   } catch (e) {
     say('Could not start: ' + e.message);
