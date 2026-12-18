@@ -12,7 +12,8 @@ canvas{width:100%;touch-action:none;background:#000;border-radius:8px}
 input{flex:1;min-width:0;padding:12px;font-size:1rem}
 button,select{flex:1;padding:12px 4px;font-size:1rem}
 table{width:100%;border-collapse:collapse;margin-bottom:12px}
-td,th{border:1px solid #8888;padding:6px;text-align:left;font-size:.9rem}
+td,th{border:1px solid #8888;padding:5px;text-align:left;font-size:.85rem}
+#counts{display:block;overflow-x:auto}   /* the Movement column used to be cut off */
 #cover{position:fixed;inset:0;background:#000;z-index:9;touch-action:none}
 #cover[hidden]{display:none}
 #cover span{position:absolute;bottom:20px;width:100%;text-align:center;color:#444}
@@ -30,7 +31,7 @@ td,th{border:1px solid #8888;padding:6px;text-align:left;font-size:.9rem}
 <div class="row"><button id="shape">Shape: Box</button><button id="park">Ignore my parked car</button><button id="engine">Model: Current</button>
 </div>
 <div class="row"><button id="cam">Camera: Back</button><button id="auto">Auto-switch: OFF</button></div>
-<div class="row"><button id="both">Both cameras (test): OFF</button></div>
+<div class="row"><button id="both">Both cameras (test): OFF</button><button id="quality">Quality: Low</button></div>
 <div class="row"><button id="clear">Clear all shapes (0)</button><button id="move">Movement alert: OFF</button></div>
 <h3>Telegram alerts</h3>
 <div class="row"><input id="token" type="password" placeholder="Bot token" autocomplete="off"></div>
@@ -58,10 +59,13 @@ const frame = make(), fctx = frame.getContext('2d');       // zoomed + brightene
 const probe = make(), pctx = probe.getContext('2d', {willReadFrequently: true});
 probe.width = 32; probe.height = 24;
 const MODES = ['Auto', 'Day', 'Night'];
+// Camera resolution. Detection always runs on a 640 px copy, so higher quality costs mostly recording and battery.
+const QUALITY = [{name: 'Low', width: 640}, {name: 'HD', width: 1280}, {name: 'Full HD', width: 1920}];
+const det = make(), dctx = det.getContext('2d');
 let model, audio, draft, dragStart, boxes = [], recorder, db;
 let cams = {user: {}, environment: {}};
 const video2 = document.createElement('video');
-let moveMode = 0, moveStreak = 0, lastMove = 0, lastCounted = 0, regionChanged = 0;
+let quality = 0, moveMode = 0, moveStreak = 0, lastMove = 0, lastCounted = 0, regionChanged = 0;
 let zones = [], lines = [], shape = 'box', both = false, facing = 'environment', autoMin = 0, cameraSince = 0, switching = false;
 let basicModel, accurateModel, parked = null, saver = true, activeUntil = 0, lastScan = 0, previous;
 let flashOn = true, soundOn = true, torchTimer, lastAlarm = 0;
@@ -86,8 +90,10 @@ function showPeriod(key) {                                // yyyy-mm, yyyy-mm-dd
 
 // ---------- settings and helper functions ----------
 try {
-  const saved = JSON.parse(localStorage.getItem('carguard-settings') || '{}');
-  cams = {...cams, ...(saved.cams || {})};
+  const saved = JSON.parse(localStorage.getItem('carguard-settings') || localStorage.getItem('carguard') || '{}');
+  cams = {...cams, ...(saved.cams || (saved.size ? {environment: saved} : {}))};
+  if (typeof saved.quality === 'number' && saved.quality >= 0 && saved.quality <= 2) quality = saved.quality;
+  if (typeof saved.mode === 'number' && saved.mode >= 0 && saved.mode <= 2) mode = saved.mode;
   if (saved.shape === 'box' || saved.shape === 'line') shape = saved.shape;
   if (typeof saved.flashOn === 'boolean') flashOn = saved.flashOn;
   if (typeof saved.soundOn === 'boolean') soundOn = saved.soundOn;
@@ -105,7 +111,7 @@ function remember() {
       size: [view.width, view.height]
     };
     localStorage.setItem('carguard-settings', JSON.stringify({
-      cams, shape, flashOn, soundOn, saver, moveMode, autoMin
+      cams, shape, quality, mode, flashOn, soundOn, saver, moveMode, autoMin
     }));
   } catch (e) {
     // Settings remain usable for the current page session if storage is unavailable.
@@ -113,6 +119,8 @@ function remember() {
 }
 
 function showSettings() {
+  $('quality').textContent = 'Quality: ' + QUALITY[quality].name;
+  $('light').textContent = 'Light: ' + MODES[mode];
   $('flash').textContent = 'Flash: ' + (flashOn ? 'ON' : 'OFF');
   $('sound').textContent = 'Sound: ' + (soundOn ? 'ON' : 'OFF');
   $('saver').textContent = 'Battery saver: ' + (saver ? 'ON' : 'OFF');
@@ -132,26 +140,22 @@ function isVehicle(type) {
   return type === 'Car' || type === 'Bike';
 }
 
-function isParked(bbox) {
+// True when a detection is mostly inside the saved car outline and not much smaller than it.
+function isParked([x, y, w, h]) {
   if (!parked) return false;
-  const [x1, y1, w1, h1] = bbox;
-  const [x2, y2, w2, h2] = parked;
-  const left = Math.max(x1, x2);
-  const top = Math.max(y1, y2);
-  const right = Math.min(x1 + w1, x2 + w2);
-  const bottom = Math.min(y1 + h1, y2 + h2);
-  if (right <= left || bottom <= top) return false;
-  const intersection = (right - left) * (bottom - top);
-  const smallerArea = Math.min(w1 * h1, w2 * h2);
-  return smallerArea > 0 && intersection / smallerArea >= 0.45;
+  const [px, py, pw, ph] = parked;
+  const overlap = Math.max(0, Math.min(x + w, px + pw) - Math.max(x, px)) *
+                  Math.max(0, Math.min(y + h, py + ph) - Math.max(y, py));
+  return overlap > 0.8 * w * h && w * h > 0.4 * pw * ph;
 }
+showSettings();
 const fileName = (id, ext) => stampOf(id).replace(/[: ]/g, '-') + '.' + ext;
 const recording = () => recorder && recorder.state !== 'inactive';
 
 // ---------- storage ----------
-const open = indexedDB.open('carguard', 1);
-open.onupgradeneeded = () => open.result.createObjectStore('events', {keyPath: 'id'});
-open.onsuccess = () => { db = open.result; cleanup(); setInterval(cleanup, 3600000); };
+const dbRequest = indexedDB.open('carguard', 1);
+dbRequest.onupgradeneeded = () => dbRequest.result.createObjectStore('events', {keyPath: 'id'});
+dbRequest.onsuccess = () => { db = dbRequest.result; cleanup(); setInterval(cleanup, 3600000); };
 // After 30 days, remove photos and videos but keep the small count entries for month-wise reports.
 const KEEP_DAYS = 30;
 function cleanup() {
@@ -209,7 +213,7 @@ function drawLine({x1, y1, x2, y2}) {
 function draw() {
   if (switching) return requestAnimationFrame(draw);   // camera is being changed
   const w = video.videoWidth / zoom, h = video.videoHeight / zoom;
-  fctx.filter = `brightness(${gain}) contrast(${gain > 1.3 ? 1.15 : 1})`;
+  fctx.filter = Math.abs(gain - 1) < 0.03 ? 'none' : `brightness(${gain}) contrast(${gain > 1.3 ? 1.15 : 1})`;
   fctx.drawImage(video, (video.videoWidth - w) / 2, (video.videoHeight - h) / 2, w, h,
                  0, 0, frame.width, frame.height);
   vctx.drawImage(frame, 0, 0);
@@ -233,7 +237,7 @@ function draw() {
   // In black screen mode, redraw only 5 times a second unless a video is being recorded.
   const idle = saver && Date.now() > activeUntil;
   if ((idle || !$('cover').hidden) && !recording()) setTimeout(draw, 200);
-  else requestAnimationFrame(draw);
+  else setTimeout(() => requestAnimationFrame(draw), 40);     // about 20 pictures a second is enough
 }
 
 // ---------- motion check (much cheaper than full detection) ----------
@@ -249,6 +253,11 @@ function inWatchedArea(x, y) {
     });
 }
 
+// Does a detected object touch a drawn box, or come near a drawn line?
+function overlapsWatched({bbox: [x, y, w, h]}) {
+  return [0, 0.5, 1].some(fx => [0, 0.5, 1].some(fy => inWatchedArea(x + w * fx, y + h * fy)));
+}
+
 function motion() {
   sctx.drawImage(frame, 0, 0, 64, 48);
   const d = sctx.getImageData(0, 0, 64, 48).data;
@@ -259,11 +268,12 @@ function motion() {
     grey[i] = 0.3 * d[4 * i] + 0.6 * d[4 * i + 1] + 0.1 * d[4 * i + 2];
     if (previous && Math.abs(grey[i] - previous[i]) > 25) {
       changed++;
-      if (moveMode && inWatchedArea((i % 64 + 0.5) * view.width / 64, (Math.floor(i / 64) + 0.5) * view.height / 48)) regionChanged++;
+      if ((moveMode || zones.length || lines.length) && inWatchedArea((i % 64 + 0.5) * view.width / 64, (Math.floor(i / 64) + 0.5) * view.height / 48)) regionChanged++;
     }
   }
   previous = grey;
-  return changed > 15 || (moveMode > 0 && regionChanged >= 8);   // about 0.5% of the picture
+  // About 0.5% of the picture, or even a small change near a drawn shape, wakes full detection.
+  return changed > 15 || ((zones.length || lines.length) && regionChanged >= 4);
 }
 
 // Movement inside the drawn shapes, even when nothing is recognised.
@@ -428,7 +438,7 @@ function track(list, now) {
   list.forEach(b => tracks.forEach(t => {
     const [ax, ay] = feet(b.bbox), [bx, by] = feet(t.bbox);
     const d = Math.hypot(ax - bx, ay - by);
-    if ((b.type === t.type || (isVehicle(b.type) && isVehicle(t.type))) && d < Math.max(80, b.bbox[2])) pairs.push({b, t, d});
+    if ((b.type === t.type || (isVehicle(b.type) && isVehicle(t.type))) && d < Math.max(110, b.bbox[2] * 1.5)) pairs.push({b, t, d});
   }));
   const used = new Set();
   pairs.sort((a, b) => a.d - b.d).forEach(({b, t}) => {
@@ -465,7 +475,14 @@ function track(list, now) {
   return crossed;
 }
 
+async function detectObjects() {
+  dctx.drawImage(frame, 0, 0, det.width, det.height);
+  const k = frame.width / det.width;
+  return (await model.detect(det)).map(f => ({...f, bbox: f.bbox.map(v => v * k)}));
+}
+
 async function detect() {
+  let delay = 200;
   try {
     // Auto-switch cameras when the time is up and nothing is being recorded.
     if (autoMin && !both && !switching && !paused && !recording() && Date.now() - cameraSince > autoMin * 60000)
@@ -479,9 +496,10 @@ async function detect() {
       // When nothing moves, run full detection only every 1.5 seconds as a safety check.
       if (saver && !busy && time - lastScan < 1500) { moveStreak = 0; return setTimeout(detect, 200); }
       lastScan = time;
-      const found = await model.detect(frame);
+      delay = !saver || busy ? 30 : 200;          // when something moves, detect as fast as the phone can
+      const found = await detectObjects();
       if (paused) return setTimeout(detect, 200);
-      boxes = dropRiders(found.filter(f => CAT[f.class] && f.score > (model === accurateModel && f.class === 'person' ? 0.35 : gain > 1.3 ? 0.4 : 0.5))
+      boxes = dropRiders(found.filter(f => CAT[f.class] && f.score > (model === accurateModel && f.class === 'person' ? 0.35 : (gain > 1.3 || zones.length || lines.length) ? 0.4 : 0.5))
                               .map(f => ({bbox: f.bbox, type: CAT[f.class]})))
               .filter(b => !(isVehicle(b.type) && isParked(b.bbox)));
       const now = Date.now();
@@ -490,7 +508,10 @@ async function detect() {
       // Recognised objects are counted as themselves, so movement is ignored just after them.
       const calm = now - lastCounted > 10000 && !boxes.some(b => b.track && b.track.counted && b.track.inside);
       if (!calm) moveStreak = 0;
-      else if ((zones.length || lines.length) && !dragStart && movementTrigger(regionChanged, now)) crossed.push({type: 'Movement'});
+      else if ((zones.length || lines.length) && !dragStart && movementTrigger(regionChanged, now)) {
+        const seen = boxes.find(overlapsWatched);       // name what was seen, e.g. Person, instead of plain Movement
+        crossed.push({type: seen ? seen.type : 'Movement'});
+      }
       const present = crossed.length > 0 ||
                       (zones.length > 0 && boxes.some(b => b.track && b.track.counted && b.track.inside));
       if (present) {
@@ -522,7 +543,7 @@ async function detect() {
   } catch (e) {
     say('Error: ' + e.message);
   }
-  setTimeout(detect, 200);
+  setTimeout(detect, delay);
 }
 
 // ---------- buttons ----------
@@ -616,7 +637,7 @@ $('park').onclick = async () => {
   if (!model) return say('Start the camera first.');
   if (parked) parked = null;
   else {
-    const cars = (await model.detect(frame)).filter(f => CAT[f.class] && isVehicle(CAT[f.class]));
+    const cars = (await detectObjects()).filter(f => CAT[f.class] && isVehicle(CAT[f.class]));
     cars.sort((a, b) => b.bbox[2] * b.bbox[3] - a.bbox[2] * a.bbox[3]);
     if (!cars.length) return say('Car not detected. Make sure the whole car is visible and try again.');
     parked = cars[0].bbox;
@@ -756,6 +777,19 @@ $('wipe').onclick = () => {
 };
 
 // ---------- camera choice ----------
+function scaleShape(o, k) {
+  return Array.isArray(o) ? o.map(v => v * k)
+    : Object.fromEntries(Object.entries(o).map(([key, v]) => [key, typeof v === 'number' ? v * k : v]));
+}
+$('quality').onclick = async () => {
+  quality = (quality + 1) % 3;
+  showSettings();
+  remember();
+  if (!model) return say('Quality: ' + QUALITY[quality].name + '. It applies when the camera starts.');
+  say('Changing quality...');
+  try { await openCamera(facing); say('Quality: ' + QUALITY[quality].name + ' (' + view.width + 'x' + view.height + ').'); }
+  catch (e) { say('Could not change quality: ' + e.message); }
+};
 async function openCamera(wanted) {
   switching = true;
   stopSecond();
@@ -768,14 +802,14 @@ async function openCamera(wanted) {
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({audio: false,
-      video: {facingMode: {ideal: wanted}, width: {ideal: 640}, frameRate: {ideal: 15}}});
+      video: {facingMode: {ideal: wanted}, width: {ideal: QUALITY[quality].width}, frameRate: {ideal: 15}}});
     facing = wanted;
   } catch (e) {
     if (!video.srcObject) { switching = false; throw e; }
     say('That camera could not be opened. Going back to the other one.');
     try {
       stream = await navigator.mediaDevices.getUserMedia({audio: false,
-        video: {facingMode: {ideal: oldFacing}, width: {ideal: 640}}});
+        video: {facingMode: {ideal: oldFacing}, width: {ideal: QUALITY[quality].width}}});
     } catch (e2) { switching = false; throw e2; }
   }
   video.srcObject = stream;
@@ -786,10 +820,14 @@ async function openCamera(wanted) {
   view.height = frame.height = video.videoHeight;
   // Restore this camera's own box, parked car and zoom (the box only if the picture has the same shape).
   const mine = cams[facing] || {};
-  const same = mine.size && mine.size[0] === view.width && mine.size[1] === view.height;
-  zones = same ? mine.zones || (mine.zone ? [mine.zone] : []) : [];     // also reads older saved boxes
-  lines = same ? mine.lines || (mine.line ? [mine.line] : []) : [];
-  parked = same ? mine.parked || null : null;
+  det.width = Math.min(view.width, 640);
+  det.height = Math.round(view.height * det.width / view.width);
+  // Same picture shape (even at another resolution): keep the shapes and scale them to the new size.
+  const same = mine.size && Math.abs(mine.size[0] / mine.size[1] - view.width / view.height) < 0.03;
+  const k = same ? view.width / mine.size[0] : 1;
+  zones = same ? (mine.zones || (mine.zone ? [mine.zone] : [])).map(o => scaleShape(o, k)) : [];     // also reads older saved boxes
+  lines = same ? (mine.lines || (mine.line ? [mine.line] : [])).map(o => scaleShape(o, k)) : [];
+  parked = same && mine.parked ? scaleShape(mine.parked, k) : null;
   zoom = mine.zoom || 1;
   tracks = [];
   boxes = [];
